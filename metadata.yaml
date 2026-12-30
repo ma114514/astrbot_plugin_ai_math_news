@@ -1,0 +1,9 @@
+name: astrbot_plugin_ai_math_news
+display_name: AI for Math 研究动态
+desc: 为 QQ 群推送 AI 辅助数学研究快讯和学术日报。
+version: v0.1.0
+author: ma114514
+repo: https://github.com/ma114514/astrbot_plugin_ai_math_news
+astrbot_version: ">=4.29.4,<5"
+support_platforms:
+  - aiocqhttp

@@ -1,0 +1,37 @@
+{
+  "target_groups": {
+    "description": "目标 QQ 群",
+    "type": "list",
+    "_special": "umo",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "选择 OneBot 群会话。留空时暂停采集和推送。"
+  },
+  "llm_provider_id": {
+    "description": "筛选和摘要模型",
+    "type": "string",
+    "_special": "select_provider",
+    "default": "",
+    "hint": "留空使用 AstrBot 默认文本模型，各群共用。"
+  },
+  "interval_minutes": {
+    "description": "检查间隔（分钟）",
+    "type": "int",
+    "default": 180,
+    "hint": "15～1440。间隔越短，搜索和模型调用越多。"
+  },
+  "daily_time": {
+    "description": "日报时间（北京时间）",
+    "type": "string",
+    "default": "20:00",
+    "hint": "24 小时制，格式 HH:MM。"
+  },
+  "daily_limit": {
+    "description": "日报最多条数",
+    "type": "int",
+    "default": 5,
+    "hint": "1～5。没有入选新闻时不发送。"
+  }
+}
