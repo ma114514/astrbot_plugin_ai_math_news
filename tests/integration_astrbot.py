@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 PLUGIN = "astrbot_plugin_ai_math_news"
 TARGET = "right:GroupMessage:200_1234"
@@ -21,7 +21,9 @@ async def exercise(root: Path, archive: Path) -> None:
     from aiocqhttp.api_impl import ResultStore
     from aiocqhttp.exceptions import NetworkError
     from astrbot.api.event import AstrMessageEvent
-    from astrbot.core import astrbot_config
+    from astrbot.core import astrbot_config, db_helper, sp
+    from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
+    from astrbot.core.umop_config_router import UmopConfigRouter
     from astrbot.core.platform.platform import Metric
     from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import (
         AiocqhttpAdapter,
@@ -52,7 +54,6 @@ async def exercise(root: Path, archive: Path) -> None:
                 reply.update(status="failed", retcode=100)
             asyncio.get_running_loop().call_soon(ResultStore.add, reply)
 
-    context = Context.__new__(Context)
     config = {"ws_reverse_host": "localhost", "ws_reverse_port": 0}
     adapters = [
         AiocqhttpAdapter({**config, "id": platform_id}, {}, asyncio.Queue())
@@ -70,9 +71,23 @@ async def exercise(root: Path, archive: Path) -> None:
             "websearch_tavily_key": ["simulation"],
         },
     }
-    context._config = tavily_config
-    context.astrbot_config_mgr = SimpleNamespace(get_conf=lambda umo: astrbot_config)
-    context.platform_manager = SimpleNamespace(platform_insts=adapters)
+    router = UmopConfigRouter(sp)
+    await router.initialize()
+    profiles = AstrBotConfigManager(astrbot_config, router, sp)
+    await profiles.initialize()
+    context = Context(
+        asyncio.Queue(),
+        tavily_config,
+        db_helper,
+        Mock(),
+        SimpleNamespace(platform_insts=adapters, get_insts=lambda: adapters),
+        Mock(),
+        Mock(),
+        SimpleNamespace(default_persona=""),
+        profiles,
+        Mock(),
+        Mock(),
+    )
     context.get_using_provider_async = AsyncMock(
         return_value=SimpleNamespace(meta=lambda: SimpleNamespace(id="shared"))
     )
@@ -84,6 +99,8 @@ async def exercise(root: Path, archive: Path) -> None:
     with patch.object(Metric, "upload", new=AsyncMock()):
         await manager.install_plugin_from_file(str(copy))
     metadata = context.get_registered_star(PLUGIN)
+    assert metadata.activated and isinstance(metadata.star_cls, metadata.star_cls_type)
+    assert Path(metadata.module.__file__).is_relative_to(root / "data/plugins")
     assert not metadata.star_cls.tasks
     assert (
         metadata.config["daily_time"] == "20:00"
@@ -106,7 +123,7 @@ async def exercise(root: Path, archive: Path) -> None:
     def add(i):
         rows.append(
             source.Item(
-                "arXiv", f"https://arxiv.org/abs/2612.0000{i}", f"problem {i}", quote
+                "arXiv", f"https://arxiv.org/abs/2612.{i:05d}", f"problem {i}", quote
             )
         )
 
@@ -122,7 +139,7 @@ async def exercise(root: Path, archive: Path) -> None:
         data = json.loads(prompt.splitlines()[-1])
         stories = []
         for item in data["items"]:
-            number = int(item["title"][-1])
+            number = int(item["title"].split()[-1])
             stories.append(
                 {
                     "ids": [item["id"]],
@@ -248,9 +265,19 @@ async def exercise(root: Path, archive: Path) -> None:
                 "ValueError" in plugin.store.status()
                 and "private key" not in plugin.store.status()
             )
-            assert len(plugin.store.candidates(clock)) == 1
+            assert not plugin.store.candidates(clock)
+            assert "筛选失败 1 条" in plugin.store.status()
             context.llm_generate.side_effect = answer
+            before = context.llm_generate.await_count
+            clock += 899
+            plugin = await load()
             await plugin._scan()
+            assert context.llm_generate.await_count == before
+            clock += 1
+            assert len(plugin.store.candidates(clock)) == 1
+            await plugin._scan()
+            assert context.llm_generate.await_count == before + 1
+            assert "筛选失败" not in plugin.store.status()
             right.reject_group = 5678
             await plugin._dispatch()
             assert len(right.requests) == 10 and "待重试" in plugin.store.status()
@@ -337,6 +364,131 @@ async def exercise(root: Path, archive: Path) -> None:
         finally:
             await plugin.terminate()
 
+    # Exercise the actual installed batch loop, delivery claims and restart.
+    with (
+        patch.object(Metric, "upload", new=AsyncMock()),
+        patch.object(asyncio, "create_task", side_effect=pause),
+        patch(
+            "aiohttp.ClientSession._request",
+            side_effect=AssertionError("unexpected HTTP"),
+        ),
+    ):
+        clock += 7200
+        plugin = await load()
+        try:
+            rows.clear()
+            for i in range(10, 22):
+                add(i)
+            context.llm_generate.reset_mock()
+
+            def timeout_once(**kwargs):
+                if context.llm_generate.await_count == 1:
+                    raise TimeoutError("private batch details")
+                return answer(**kwargs)
+
+            context.llm_generate.side_effect = timeout_once
+            before = len(right.requests)
+            await plugin._scan()
+            assert context.llm_generate.await_count == 2
+            status = plugin.store.status()
+            assert (
+                "筛选失败 6 条" in status
+                and "入选 6" in status
+                and "private" not in status
+            ), status
+            assert not plugin.store.candidates(clock)
+            assert [entry.url for entry in plugin.store.candidates(clock + 900)] == [
+                row.url for row in rows[:6]
+            ]
+            await plugin._dispatch()
+            sent = right.requests[before:]
+            assert len(sent) == 12
+            assert all(row.url not in str(sent) for row in rows[:6])
+            assert all(sum(row.url in str(r) for r in sent) == 2 for row in rows[6:])
+            plugin = await load()
+            clock += 900
+            await plugin._scan()
+            await plugin._dispatch()
+            assert context.llm_generate.await_count == 3
+            assert len(right.requests) == before + 24
+            assert all(
+                sum(row.url in str(r) for r in right.requests[before:]) == 2
+                for row in rows
+            )
+            assert "待筛选 0" in plugin.store.status()
+            print(
+                "Timeout in batch 1, batch 2 delivered to both groups, retry after reload delivered only the six failed items"
+            )
+
+            rows.clear()
+            for i in range(30, 60):
+                add(i)
+            skipped = SimpleNamespace(
+                completion_text=json.dumps(
+                    {"stories": [], "hold": [], "skip": [1, 2, 3, 4, 5, 6]}
+                )
+            )
+            context.llm_generate.reset_mock()
+            context.llm_generate.side_effect = [
+                TimeoutError(),
+                skipped,
+                RuntimeError("private response"),
+                TimeoutError(),
+            ]
+            await plugin._scan()
+            status = plugin.store.status()
+            assert context.llm_generate.await_count == 4 and "连续 2 批" in status, (
+                status
+            )
+            assert (
+                "筛选失败 18 条" in status
+                and "筛除 6" in status
+                and "private" not in status
+            )
+            assert len(plugin.store.candidates(clock)) == 6
+            with plugin.store.db() as db:
+                for retry in db.execute("SELECT error FROM review_retry"):
+                    assert retry["error"] in ("TimeoutError", "RuntimeError")
+            clock += 900
+            context.llm_generate.side_effect = None
+            context.llm_generate.return_value = skipped
+            await plugin._scan()
+            assert (
+                context.llm_generate.await_count == 8
+                and not plugin.store.candidates(clock)
+            )
+            assert "待筛选 0" in plugin.store.status()
+            print(
+                "A valid batch reset the failure count. Two consecutive failures stopped the scan and left the last batch untouched"
+            )
+
+            rows.clear()
+            for i in range(60, 78):
+                add(i)
+            context.llm_generate.reset_mock()
+            context.llm_generate.return_value = SimpleNamespace(
+                completion_text="invalid"
+            )
+            await plugin._scan()
+            assert context.llm_generate.await_count == 4
+            assert "筛选失败 12 条" in plugin.store.status()
+            pending = plugin.store.candidates(clock)
+            assert len(pending) == 6
+            context.llm_generate.side_effect = asyncio.CancelledError()
+            try:
+                await plugin._scan()
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("scan swallowed cancellation")
+            assert plugin.store.candidates(clock) == pending
+            assert "本轮中断" in plugin.store.status() and not wrong.requests
+            print(
+                "Malformed response repair capped at one per batch. Cancellation preserved untouched inputs"
+            )
+        finally:
+            await plugin.terminate()
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
@@ -348,13 +500,17 @@ if __name__ == "__main__":
         archive = Path(sys.argv[1]).resolve()
 
         async def run():
-            from astrbot.core import db_helper
+            from astrbot.core import db_helper, sp
 
             try:
                 await asyncio.wait_for(db_helper.initialize(), timeout=10)
-                await asyncio.wait_for(exercise(root, archive), timeout=30)
+                await sp.initialize()
+                await asyncio.wait_for(exercise(root, archive), timeout=45)
             finally:
+                await sp.close()
                 await db_helper.engine.dispose()
 
         asyncio.run(run())
-    print("AstrBot 4.29.4 ZIP install and simulated OneBot checks passed.")
+    from astrbot import __version__
+
+    print(f"AstrBot {__version__} ZIP install and simulated OneBot checks passed.")

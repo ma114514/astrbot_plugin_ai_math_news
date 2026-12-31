@@ -4,7 +4,7 @@
 
 ## 安装与启用
 
-1. 下载 [v0.1.0 安装包](https://github.com/ma114514/astrbot_plugin_ai_math_news/releases/download/v0.1.0/astrbot_plugin_ai_math_news_v0.1.0.zip)，在 AstrBot 插件页上传 ZIP。需要 AstrBot 4.29.4 或更高的 4.x 版本、`aiocqhttp` 适配器和 Beautiful Soup 4。
+1. 下载 [v0.2.0 安装包](https://github.com/ma114514/astrbot_plugin_ai_math_news/releases/download/v0.2.0/astrbot_plugin_ai_math_news_v0.2.0.zip)，在 AstrBot 插件页上传 ZIP。需要 AstrBot 4.29.4 或更高的 4.x 版本、`aiocqhttp` 适配器和 Beautiful Soup 4。
 2. 选择能按提示返回 JSON 的文本模型。需要补充联网检索时，在 AstrBot **默认配置**中启用联网搜索，选择 Tavily 并填写密钥。搜索不可用时仍会检查直接订阅源。模型和搜索服务可能产生费用。
 3. 打开插件配置，选择机器人已加入的一个或多个 QQ 群。需要手填时，在目标群使用 `/sid` 获取完整会话标识，例如 `onebot:GroupMessage:123456789`。请用自己的接入 ID 和群号。
 4. 保存并重载插件。配置了目标群后立即检查，首次检查也可能发送快讯。建议先配置测试群。清空目标列表并重载即可暂停。
@@ -23,9 +23,15 @@
 - 关注 AI 在数学研究中发现猜想、证明结论、构造反例的实际贡献，以及相关学术论文、会议、团队与研究计划。仅刷新竞赛分数、发布模型或工具、研究 AI 背后的数学原理不入选。
 - 直接读取 [arXiv 数学 RSS](https://rss.arxiv.org/rss/math)、[北大数学科学学院会议目录](https://math.pku.edu.cn/kxyj/xzky/index.htm)和[马普数学科学研究所活动目录](https://www.mis.mpg.de/events/)。先按论文标题与摘要、会议标题初筛，再读取同站会议详情。会议日期按活动时间理解。目录改版、标题没提 AI、跨学科论文未进入数学分类都可能导致遗漏。
 - 通过 [Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/search) 检索最近一周的中英文研究动态及学术活动，补充公开项目、研究者和媒体线索。无法保证覆盖未收录、需登录或更新延迟的页面。每轮 3 次基础检索，每次最多 8 个结果。按默认间隔，连续运行 30 天约 720 次常规检索。待核实线索每轮最多另查 2 次，重载、密钥轮换及模型调用另计。
-- 模型每批最多处理 6 份材料，每轮最多 120 份，其他候选留待后续轮次。仅向模型提交公开资料、日期和近期入选标题。插件不会把群消息交给模型做新闻筛选。模型输出格式不符时再请求一次。
+- 模型每批最多处理 6 份材料，每轮最多 120 份。仅向模型提交公开资料、日期和近期入选标题。插件不会把群消息交给模型做新闻筛选。模型输出格式不符时再请求一次。
 - 每条消息包括中文标题、100～150 字摘要、验证状态或活动公告说明、原始链接。模型依据摘要、公告正文或搜索片段判断一手来源，插件核对来源编号和原文引文，只发送输入中已有的链接。不会下载搜索结果中的任意网页，也不会独立审查数学证明。预印本可触发快讯，重要结论请查阅原文。
 - 规范化链接、论文编号和标题用于去重。模型结合最近 30 天内最多 80 个标题识别跨语言报道。相同网址的已处理内容不会反复分析，原址更正或不同标题的转载可能漏识别。
+
+## 筛选和重试
+
+- 首批优先检查新到的材料，其余未尝试的材料按入队顺序处理。每轮为到期重试和待核实材料预留 24 个名额。任一队列不足时，另一队列可用剩余名额。
+- 某批超时或模型无法给出有效结果时，继续处理下一批。连续两批都没有可用结果时停止本轮筛选，尚未尝试的材料留在队列里。日报和已入选快讯仍可照常投递。
+- 输出修正后仍有部分引文或摘要不合格时，仅重试相关材料。每条材料首次失败后至少等待 15 分钟，重复失败时等待时间翻倍，最长 6 小时。到期后在下一轮检查中参与排队。重载不会清除等待时间，成功处理后清除失败记录。
 
 ## 发送和排错
 
@@ -37,7 +43,7 @@
 | 来源显示 0 条 | 该来源没有命中初筛。检查是否另有网络、目录结构、搜索额度等错误。 |
 | 本轮新增 0 或筛除 | 来源可能重复、没有新内容或不符合选题。查看待筛选数和日报候选数。 |
 | 待核实 | 缺少可信一手材料，后续轮次复查。候选和待核实记录超过 3 天后过期。 |
-| 筛选未完成 | 检查文本模型、额度、上下文长度和 JSON 输出。未处理完的候选保留到后续轮次。 |
+| 筛选未完成 | 查看失败条数和最早可重试时间，检查文本模型、额度、上下文长度和 JSON 输出。 |
 | 待重试 | 检查 OneBot 连接、群权限和机器人是否在群。明确失败的群约 10 分钟后重试，满 24 小时停止。 |
 | 待确认 | 发送中断或未收到明确回执。先核对群历史，插件不会自动重发，可能漏发。 |
 
@@ -45,17 +51,19 @@
 
 ## 开发验证
 
-在插件的上一级目录中使用 Python 3.12，安装 AstrBot 4.29.4、Ruff、PyYAML 和插件依赖。安装包包含运行文件、使用说明及 [MIT 许可证](LICENSE)。
+在插件的上一级目录中使用 Python 3.12，安装 AstrBot 4.29.4、Ruff 和 PyYAML。安装包包含运行文件、使用说明及 [MIT 许可证](LICENSE)。
 
 ```sh
+python -m pip install -r astrbot_plugin_ai_math_news/requirements.txt
+python -m pip check
 python -m unittest discover -s astrbot_plugin_ai_math_news/tests -v
 ruff check astrbot_plugin_ai_math_news
 ruff format --check astrbot_plugin_ai_math_news
 python -m compileall -q astrbot_plugin_ai_math_news
 python astrbot_plugin_ai_math_news/build.py
-python -m zipfile -t packages/astrbot_plugin_ai_math_news_v0.1.0.zip
-python astrbot_plugin_ai_math_news/tests/integration_astrbot.py packages/astrbot_plugin_ai_math_news_v0.1.0.zip
+python -m zipfile -t packages/astrbot_plugin_ai_math_news_v0.2.0.zip
+python astrbot_plugin_ai_math_news/tests/integration_astrbot.py packages/astrbot_plugin_ai_math_news_v0.2.0.zip
 python -m astrbot_plugin_ai_math_news.tests.check_sources
 ```
 
-集成测试在临时 AstrBot 数据目录安装 ZIP，使用模拟搜索、模型和 OneBot 对端验证自动采集、管理员指令、两群快讯、定时日报、单群失败、重载和回执丢失。最后一项联网读取三个公开订阅源，零匹配允许通过，读取或解析失败会报错。真实部署还需确认目标网络、Tavily 额度、模型筛选质量和 QQ 实际送达情况。
+集成测试在临时 AstrBot 数据目录安装 ZIP，使用模拟搜索、模型和 OneBot 对端验证自动采集、管理员指令、两群快讯、定时日报、单群失败和回执丢失。另模拟首批超时、部分筛选失败、连续失败暂停、任务取消和重载后的到期重试。最后一项联网读取三个公开订阅源，零匹配允许通过，读取或解析失败会报错。真实部署还需确认目标网络、Tavily 额度、模型筛选质量和 QQ 实际送达情况。

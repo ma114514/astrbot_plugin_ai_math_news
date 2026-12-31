@@ -13,13 +13,13 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, StarTools
 
-from .review import SYSTEM, review
+from .review import SYSTEM, Review, review
 from .settings import BJ, PLUGIN, NewsError, Settings, reason
 from .sources import QUERIES, SOURCE_ERRORS, Sources
-from .store import Store
+from .store import BATCH, Store
 
 SOURCE_NAMES = ("arXiv", "北京大学", "马普所", *QUERIES)
-BATCH = 6
+FAILURE_LIMIT = 2
 
 
 def now():
@@ -53,7 +53,7 @@ class MathNews(Star):
         self.http = aiohttp.ClientSession(
             trust_env=True,
             timeout=aiohttp.ClientTimeout(total=25),
-            headers={"User-Agent": "AstrBot-AIMathNews/0.1.0"},
+            headers={"User-Agent": "AstrBot-AIMathNews/0.2.0"},
         )
         self.sources = Sources(self.http, self.context.get_config)
         self.tasks = [
@@ -140,20 +140,33 @@ class MathNews(Star):
                     stamp,
                 )
             items = await asyncio.to_thread(self.store.candidates, stamp)
+            failures_in_a_row = 0
             for start in range(0, len(items), BATCH):
                 batch = items[start : start + BATCH]
                 recent = await asyncio.to_thread(self.store.recent, now())
                 try:
                     decision = await review(self._generate, batch, recent, today)
-                except NewsError as exc:
-                    errors.append(reason(exc))
-                    continue
+                except Exception as exc:  # Each provider has its own SDK exceptions.
+                    decision = Review([], [], [], reason(exc))
                 if decision.error:
                     errors.append(decision.error)
                 await asyncio.to_thread(
                     self.store.apply, batch, decision, self.settings.groups, now()
                 )
-                self.wake.set()
+                if decision.stories:
+                    self.wake.set()
+                if decision.stories or decision.hold or decision.skip:
+                    failures_in_a_row = 0
+                else:
+                    failures_in_a_row += 1
+                    if failures_in_a_row >= FAILURE_LIMIT:
+                        errors.append(
+                            f"连续 {FAILURE_LIMIT} 批无有效结果，本轮停止筛选"
+                        )
+                        break
+        except asyncio.CancelledError:
+            errors.append("本轮中断")
+            raise
         except Exception as exc:  # noqa: BLE001 - provider SDKs have no shared exception base, never log their payloads
             errors.append(reason(exc))
         finally:

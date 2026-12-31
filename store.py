@@ -12,6 +12,11 @@ from .settings import BJ, Settings
 from .sources import Item
 
 DAY = 86400
+BATCH = 6
+SCAN_LIMIT = 120
+RECHECK_SLOTS = 4 * BATCH
+RETRY_BASE = 15 * 60
+RETRY_CAP = 6 * 3600
 ARXIV_ID = re.compile(
     r"(?:arxiv\s*:\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5})(?!\d)", re.IGNORECASE
 )
@@ -39,6 +44,7 @@ class Store:
     def db(self):
         con = sqlite3.connect(self.path, timeout=5)
         con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
         try:
             with con:
                 con.execute("BEGIN IMMEDIATE")
@@ -53,6 +59,10 @@ class Store:
                     url TEXT PRIMARY KEY, item TEXT NOT NULL, first_seen INTEGER NOT NULL,
                     state TEXT NOT NULL DEFAULT 'new', checked INTEGER DEFAULT 0, searched INTEGER DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS pending ON input(state,checked);
+                CREATE TABLE IF NOT EXISTS review_retry(
+                    url TEXT PRIMARY KEY REFERENCES input(url) ON DELETE CASCADE,
+                    failed_at INTEGER NOT NULL, next_attempt INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL, error TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS story(
                     id INTEGER PRIMARY KEY, signature TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
                     paper TEXT UNIQUE, body TEXT NOT NULL, score INTEGER NOT NULL, created INTEGER NOT NULL,
@@ -87,6 +97,9 @@ class Store:
             db.execute(
                 "UPDATE input SET state='expired' WHERE state IN ('new','hold') AND first_seen<?",
                 (now - 3 * DAY,),
+            )
+            db.execute(
+                "DELETE FROM review_retry WHERE url IN (SELECT url FROM input WHERE state='expired')"
             )
 
     def finish(self, now, error):
@@ -128,8 +141,10 @@ class Store:
         with self.db() as db:
             rows = db.execute(
                 """SELECT item,url FROM input WHERE state='hold' AND searched<=?
+                  AND NOT EXISTS (SELECT 1 FROM review_retry r
+                                  WHERE r.url=input.url AND r.next_attempt>?)
                 ORDER BY searched, first_seen LIMIT 2""",
-                (now - DAY,),
+                (now - DAY, now),
             ).fetchall()
             db.executemany(
                 "UPDATE input SET searched=? WHERE url=?",
@@ -138,13 +153,52 @@ class Store:
             return [Item(**json.loads(r["item"])) for r in rows]
 
     def candidates(self, now):
+        """Start with one fresh batch, then the oldest untouched inputs and due retries."""
         with self.db() as db:
-            rows = db.execute(
-                """SELECT item FROM input WHERE state='new' OR (state='hold' AND checked<=?)
-                ORDER BY checked,first_seen,rowid LIMIT 120""",
-                (now - 6 * 3600,),
+            unread = """SELECT rowid,item FROM input WHERE state='new'
+                        AND NOT EXISTS (SELECT 1 FROM review_retry WHERE url=input.url) """
+            # Even if two failed batches stopped the last scan, new arrivals get
+            # into the first batch. Other unread rows retain their FIFO order.
+            fresh = dict(
+                db.execute(unread + "ORDER BY first_seen DESC,rowid LIMIT ?", (BATCH,))
             )
-            return [Item(**json.loads(r[0])) for r in rows]
+            fresh.update(
+                db.execute(unread + "ORDER BY first_seen,rowid LIMIT ?", (SCAN_LIMIT,))
+            )
+            due = [
+                row[0]
+                for row in db.execute(
+                    """SELECT i.item FROM input i LEFT JOIN review_retry r ON r.url=i.url
+                       WHERE i.state IN ('new','hold') AND
+                         (r.next_attempt<=? OR
+                          (r.url IS NULL AND i.state='hold' AND i.checked<=?))
+                       ORDER BY coalesce(r.next_attempt, i.checked+?), i.first_seen, i.rowid
+                       LIMIT ?""",
+                    (now, now - 6 * 3600, 6 * 3600, SCAN_LIMIT),
+                )
+            ]
+        # Reserve up to four batches for retries and held leads. Both queues
+        # can use the other's spare capacity without exceeding the scan limit.
+        count = SCAN_LIMIT - min(RECHECK_SLOTS, len(due))
+        payloads = list(fresh.values())[:count]
+        payloads.extend(due[: SCAN_LIMIT - len(payloads)])
+        return [Item(**json.loads(payload)) for payload in payloads]
+
+    @staticmethod
+    def _retry(db, url, error, now):
+        row = db.execute(
+            "SELECT attempts FROM review_retry WHERE url=?", (url,)
+        ).fetchone()
+        attempts = row[0] + 1 if row else 1
+        delay = min(RETRY_CAP, RETRY_BASE * 2 ** min(attempts - 1, 5))
+        db.execute(
+            """INSERT INTO review_retry(url,failed_at,next_attempt,attempts,error)
+               VALUES(?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+               failed_at=excluded.failed_at, next_attempt=excluded.next_attempt,
+               attempts=excluded.attempts, error=excluded.error""",
+            (url, now, now + delay, attempts, error[:160]),
+        )
+        db.execute("UPDATE input SET checked=? WHERE url=?", (now, url))
 
     def recent(self, now):
         with self.db() as db:
@@ -191,14 +245,15 @@ class Store:
             done = set(review.skip)
             for story in review.stories:
                 done.update(story.ids)
-            db.executemany(
-                "UPDATE input SET state=?,checked=? WHERE url=?",
-                [
-                    ("hold" if i in held else "done", now, item.url)
-                    for i, item in enumerate(items, 1)
-                    if i in held or i in done
-                ],
-            )
+            for i, item in enumerate(items, 1):
+                if i not in held and i not in done:
+                    self._retry(db, item.url, review.error or "模型未给出有效结果", now)
+                    continue
+                db.execute("DELETE FROM review_retry WHERE url=?", (item.url,))
+                db.execute(
+                    "UPDATE input SET state=?,checked=? WHERE url=?",
+                    ("hold" if i in held else "done", now, item.url),
+                )
             db.execute(
                 "UPDATE scan SET selected=selected+?,skipped=skipped+?",
                 (selected, len(review.skip)),
@@ -299,6 +354,13 @@ class Store:
                 "SELECT count(*) FROM input WHERE state='new'"
             ).fetchone()[0]
             parts.append(f"待筛选 {backlog}，待核实 {hold}，日报候选 {waiting}")
+            retries = db.execute(
+                "SELECT count(*) AS total,min(next_attempt) AS earliest FROM review_retry"
+            ).fetchone()
+            if retries["total"]:
+                parts.append(
+                    f"其中筛选失败 {retries['total']} 条，最早可重试时间 {local(retries['earliest'])}"
+                )
             issues = db.execute("""SELECT issue,target,state,error FROM delivery
                 WHERE state IN ('unknown','expired') OR (state='pending' AND error!='')
                 ORDER BY created DESC LIMIT 6""").fetchall()

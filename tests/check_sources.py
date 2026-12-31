@@ -14,7 +14,7 @@ async def main():
     async with aiohttp.ClientSession(
         trust_env=True,
         timeout=aiohttp.ClientTimeout(total=25),
-        headers={"User-Agent": "AstrBot-AIMathNews/0.1.0"},
+        headers={"User-Agent": "AstrBot-AIMathNews/0.2.0"},
     ) as http:
         sources = Sources(http, dict)
         failed = False

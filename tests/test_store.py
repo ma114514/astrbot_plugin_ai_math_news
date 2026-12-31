@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from astrbot_plugin_ai_math_news.review import Review, Story
 from astrbot_plugin_ai_math_news.settings import BJ, Settings
 from astrbot_plugin_ai_math_news.sources import Item
-from astrbot_plugin_ai_math_news.store import DAY, Store
+from astrbot_plugin_ai_math_news.store import DAY, RETRY_BASE, Store
 
 GROUPS = ("a:GroupMessage:1234", "b:GroupMessage:5678")
 CONFIG = Settings(GROUPS, "", 10800, time(20), 5)
@@ -111,7 +111,10 @@ class StoreTest(unittest.TestCase):
         rows = [paper(1), paper(2)]
         self.store.ingest("arXiv", rows, "", NOW)
         self.store.apply(rows, Review([], [], [1], "invalid"), GROUPS, NOW)
-        self.assertEqual(self.store.candidates(NOW), rows[1:])
+        self.assertFalse(self.store.candidates(NOW))
+        self.assertEqual(self.store.candidates(NOW + RETRY_BASE), rows[1:])
+        self.assertIn("筛选失败 1 条", self.store.status())
+        self.assertIn("筛除 1", self.store.status())
 
     def test_direct_evidence_priority(self):
         row = paper(1)
@@ -146,3 +149,134 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(self.store.candidates(NOW + 21600)), 3)
         self.store.begin(NOW + 4 * DAY)
         self.assertFalse(self.store.candidates(NOW + 4 * DAY))
+
+    def retries(self):
+        with self.store.db() as db:
+            return {
+                row["url"]: dict(row)
+                for row in db.execute("SELECT * FROM review_retry")
+            }
+
+    def test_retry_delays_survive_restart_and_clear_after_success(self):
+        row = paper(1)
+        self.store.ingest(row.source, [row], "", NOW)
+        stamp = NOW
+        for n, delay in enumerate((900, 1800, 3600, 7200, 14400, 21600, 21600), 1):
+            self.store.apply([row], Review([], [], [], "TimeoutError"), GROUPS, stamp)
+            self.store = Store(self.store.path)
+            self.store.initialize()
+            self.store.begin(stamp + 1)
+            self.assertEqual(
+                self.retries()[row.url],
+                {
+                    "url": row.url,
+                    "failed_at": stamp,
+                    "attempts": n,
+                    "next_attempt": stamp + delay,
+                    "error": "TimeoutError",
+                },
+            )
+            self.assertFalse(self.store.candidates(stamp + delay - 1))
+            stamp += delay
+            self.assertEqual(self.store.candidates(stamp), [row])
+        self.store.apply([row], Review([], [], [1]), GROUPS, stamp)
+        self.assertFalse(self.retries())
+        self.assertFalse(self.store.candidates(stamp + DAY))
+        self.assertNotIn("筛选失败", self.store.status())
+
+    def test_success_hold_skip_and_failures_commit_independently(self):
+        rows = [paper(i) for i in range(1, 7)]
+        self.store.ingest("arXiv", rows, "", NOW)
+        decision = Review(
+            [Story([1, 2], 1, "flash", 91, "快讯标题", "摘要", "预印本")],
+            [3],
+            [4],
+            "引文未匹配原始材料",
+        )
+        self.store.apply(rows, decision, GROUPS, NOW)
+        self.assertEqual(set(self.retries()), {rows[4].url, rows[5].url})
+        self.assertEqual(len(self.store.due(GROUPS, NOW)), 2)
+        self.assertIn("入选 1，筛除 1", self.store.status())
+        self.assertIn("待筛选 2，待核实 1", self.store.status())
+        self.assertEqual(self.store.candidates(NOW + 900), rows[4:])
+        self.store.apply(rows[4:], Review([], [1], [2]), GROUPS, NOW + 900)
+        self.assertFalse(self.retries())
+        self.assertEqual(self.store.candidates(NOW + 21600), [rows[2]])
+        self.assertEqual(self.store.candidates(NOW + 21600 + 900), [rows[2], rows[4]])
+
+    def test_new_item_enters_first_batch_even_if_120_bad_rows_are_due(self):
+        rows = [paper(i) for i in range(120)]
+        self.store.ingest("arXiv", rows, "", NOW)
+        failed = Review([], [], [], "引文未匹配原始材料")
+        for start in range(0, 120, 6):
+            self.store.apply(rows[start : start + 6], failed, GROUPS, NOW)
+        new = paper(121)
+        self.store.ingest("arXiv", [new], "", NOW + 3600)
+        self.store.begin(NOW + 3600)
+        candidates = self.store.candidates(NOW + 3600)
+        self.assertEqual(len(set(candidates)), 120)
+        self.assertEqual(candidates[0], new)
+        # A retried item must yield its place to older unprocessed work.
+        self.store.apply(
+            candidates[:6], Review([], [], [1], "invalid"), GROUPS, NOW + 3600
+        )
+        self.assertEqual(self.store.candidates(NOW + 3601), rows[5:])
+
+    def test_bounded_fair_selection_between_new_backlog_and_due_rows(self):
+        retry = [paper(i) for i in range(130)]
+        self.store.ingest("arXiv", retry, "", NOW)
+        self.store.apply(retry, Review([], [], [], "TimeoutError"), GROUPS, NOW)
+        backlog = [paper(i) for i in range(130, 270)]
+        newest = [paper(i) for i in range(270, 280)]
+        self.store.ingest("arXiv", backlog, "", NOW + 1)
+        self.store.ingest("arXiv", newest, "", NOW + 3600)
+        result = self.store.candidates(NOW + 3600)
+        self.assertEqual(result, newest[:6] + backlog[:90] + retry[:24])
+        self.assertEqual(len(set(result)), 120)
+
+    def test_hold_failure_respects_backoff_and_newest_evidence(self):
+        original = paper(3)
+        self.store.ingest("arXiv", [original], "", NOW)
+        self.store.apply([original], Review([], [1], []), GROUPS, NOW)
+        retry_time = NOW + 6 * 3600
+        self.assertEqual(self.store.candidates(retry_time), [original])
+        self.store.apply(
+            [original], Review([], [], [], "TimeoutError"), GROUPS, retry_time
+        )
+        updated = Item("arXiv", original.url, original.title, "新版摘要")
+        self.store.ingest("arXiv", [updated], "", retry_time + 1)
+        self.assertFalse(self.store.candidates(retry_time + 1))
+        self.assertFalse(self.store.followups(retry_time + 1))
+        self.assertEqual(self.store.candidates(retry_time + 900), [updated])
+        self.assertEqual(self.store.followups(retry_time + 900), [updated])
+        self.store.apply([updated], Review([], [], [1]), GROUPS, retry_time + 900)
+        self.assertFalse(self.retries())
+
+    def test_failed_input_expires_without_leaving_retry_metadata(self):
+        row = paper(2)
+        self.store.ingest("arXiv", [row], "", NOW)
+        self.store.apply([row], Review([], [], [], "invalid"), GROUPS, NOW)
+        self.store.begin(NOW + 3 * DAY + 1)
+        self.assertFalse(self.store.candidates(NOW + 3 * DAY + 1))
+        self.assertFalse(self.retries())
+        self.store.begin(NOW + 90 * DAY + 1)
+        self.store.ingest("arXiv", [row], "", NOW + 90 * DAY + 1)
+        self.assertEqual(self.store.candidates(NOW + 90 * DAY + 1), [row])
+
+    def test_retry_and_valid_stories_are_one_transaction(self):
+        import sqlite3
+
+        rows = [paper(1), paper(2)]
+        self.store.ingest("arXiv", rows, "", NOW)
+        with self.store.db() as db:
+            db.execute("""CREATE TRIGGER fail_retry BEFORE INSERT ON review_retry
+                BEGIN SELECT RAISE(ABORT, 'test disk fault'); END""")
+        decision = Review(
+            [Story([1], 1, "flash", 90, "标题", "摘要", "预印本")], [], [], "invalid"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.apply(rows, decision, GROUPS, NOW)
+        self.assertEqual(self.store.candidates(NOW), rows)
+        self.assertFalse(self.store.recent(NOW))
+        self.assertFalse(self.store.due(GROUPS, NOW))
+        self.assertFalse(self.retries())
